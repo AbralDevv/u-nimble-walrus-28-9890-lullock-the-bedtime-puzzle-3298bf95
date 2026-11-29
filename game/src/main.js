@@ -1,134 +1,155 @@
-// Boot and the one loop: input is read every frame, the world advances in fixed 1/60 s steps
-// (several in a slow frame, none in a fast one), and the renderer paints what is there. The game
-// moves between four screens: title, play, paused and game over.
-//
-// ?seed=N fixes the falling pattern. ?shot=start|play|end (with &seed=N) stages that scene
-// instead of running the loop, paints it twice and sets window.__shotReady for a screenshot.
-import { BEST_KEY, LIVES, STEP } from './config.js';
+// Entry point and fixed-timestep session loop for Lullock.
+// ?seed=N makes the sky, hillside, and piece layout deterministic.
+// ?shot=start|play|dim|end&seed=1 stages that scene, paints twice, and sets window.__shotReady = true.
+
+import { MAX_FRAME, PHASE_PLAY, PIECE_COUNT, STEP } from './config.js';
+import { computeQuietingProfile, createLullabyAudio } from './audio.js';
+import { ACTION_MUTE, ACTION_RESTART, ACTION_START, createInputController } from './input.js';
+import {
+  EVENT_ALL_SETTLED,
+  EVENT_BREATH_EXHALE,
+  EVENT_BREATH_INHALE,
+  EVENT_GOODNIGHT,
+  EVENT_SETTLED,
+  createPuzzleWorld,
+} from './puzzle.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_HIT, EVENT_OVER } from './world.js';
-import { ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
+import { createRenderer } from './render.js';
 import { stageShot } from './shots.js';
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
 const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
+const shotName = params.get('shot');
 const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
 const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
+const canvas = document.getElementById('lullock');
+const statusEl = document.getElementById('status');
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
+const world = createPuzzleWorld(createRandom(seed));
+const renderer = createRenderer(canvas, seed);
+
+function announce(message) {
+  if (statusEl) statusEl.textContent = message;
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
+export function runShot(name) {
+  stageShot(name, world);
+  const profile = computeQuietingProfile(world.state.visualProgress, world.state.closingDescent);
+  const shotAudioInfo = { muted: false, loudness: profile.loudness };
 
-function runShot(name) {
-  const scene = stageShot(name, world);
   let painted = 0;
   function paint() {
-    renderer.draw(world.state, scene.screen, scene.best);
+    renderer.draw(world.state, shotAudioInfo);
     painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
+    if (painted < 2) {
+      requestAnimationFrame(paint);
+    } else {
+      window.__lullockState = {
+        phase: world.state.phase,
+        settledCount: world.state.settledCount,
+        visualProgress: Number(world.state.visualProgress.toFixed(4)),
+        breathCycle: world.state.breath.cycleIndex,
+        breathLabel: world.state.breath.label,
+      };
+      window.__shotReady = true;
+    }
   }
   requestAnimationFrame(paint);
 }
 
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
+export function runSession() {
+  const audio = createLullabyAudio(seed);
+  const input = createInputController(
+    canvas,
+    renderer.getLayout,
+    () => world.state,
+    (pieceIndex) => world.nudgeTowardPiece(pieceIndex),
+    () => audio.unlock(),
+  );
+
   let accumulator = 0;
-  let last = performance.now();
+  let lastTime = performance.now();
 
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
+  function restartSession() {
+    world.reset(PHASE_PLAY);
     accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce(`Playing. ${LIVES} lives.`);
-  }
-
-  function endGame() {
-    screen = SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    announce(`Game over. Score ${world.state.score}. Best ${best}.`);
+    announce('Lullock started. Rotate the moon dial slowly to settle eight dream pieces.');
   }
 
   function handleActions() {
     const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM && (screen === SCREEN_TITLE || screen === SCREEN_OVER)) startGame();
-    else if (actions & ACTION_PAUSE && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if (actions & (ACTION_PAUSE | ACTION_CONFIRM) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
+    if (actions & ACTION_MUTE) {
+      const muted = audio.toggleMute();
+      announce(muted ? 'Sound muted.' : 'Sound on.');
+    }
+    if (actions & ACTION_START) {
+      world.beginSession();
+      announce('Session begun. Turn the dial gently with drag or arrow keys.');
+    }
+    if (actions & ACTION_RESTART) {
+      restartSession();
     }
   }
 
-  function step() {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, 0, true);
-      return;
+  function stepOnce() {
+    const control = input.sampleControl();
+    const events = world.step(STEP, control);
+    audio.update(STEP, world.state);
+
+    if (events & EVENT_SETTLED) {
+      const piece = world.state.lastSettledPiece;
+      audio.playSettleChime(piece, world.state.visualProgress);
+      const count = world.state.settledCount;
+      announce(`${piece ? piece.name : 'Piece'} settled. ${count} of ${PIECE_COUNT}.`);
     }
-    const events = world.step(STEP, input.direction(), false);
-    if (events & EVENT_OVER) endGame();
-    else if (events & EVENT_HIT) announce(world.state.lives === 1 ? 'Hit. 1 life left.' : `Hit. ${world.state.lives} lives left.`);
+    if (events & EVENT_ALL_SETTLED) {
+      announce('All eight dream pieces settled. The moon is full.');
+    }
+    if (events & EVENT_BREATH_INHALE) {
+      announce('Breathe in.');
+    }
+    if (events & EVENT_BREATH_EXHALE) {
+      announce('Breathe out.');
+    }
+    if (events & EVENT_GOODNIGHT) {
+      announce('Good night. Press R or click begin again.');
+    }
   }
 
   function frame(now) {
     requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
+    const dt = Math.min(Math.max(0, (now - lastTime) / 1000), MAX_FRAME);
+    lastTime = now;
+
     handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
+
+    if (!document.hidden) {
+      accumulator += dt;
+      while (accumulator >= STEP) {
+        stepOnce();
         accumulator -= STEP;
       }
     } else {
       accumulator = 0;
     }
-    renderer.draw(world.state, screen, best);
+
+    renderer.draw(world.state, audio.getInfo());
   }
 
-  // Leaving the tab pauses a running game rather than letting blocks fall unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
+  // Expose minimal read-only state hook for deterministic playtest verification.
+  window.__lullockDebug = {
+    getState: () => ({
+      phase: world.state.phase,
+      dialAngle: world.state.dialAngle,
+      settledCount: world.state.settledCount,
+      visualProgress: world.state.visualProgress,
+      breath: { ...world.state.breath },
+    }),
+  };
 
-  announce('Block Dodger. Press Space or click to start.');
+  announce('Lullock: a puzzle that dims you to sleep. Click or press Space to begin.');
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else runGame();
+if (shotName) runShot(shotName);
+else runSession();
