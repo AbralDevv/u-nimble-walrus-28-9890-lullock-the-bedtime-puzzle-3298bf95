@@ -1,155 +1,124 @@
-// Entry point and fixed-timestep session loop for Lullock.
-// ?seed=N makes the sky, hillside, and piece layout deterministic.
-// ?shot=start|play|dim|end&seed=1 stages that scene, paints twice, and sets window.__shotReady = true.
+// Lullock's entry point: build the session, wire the loop, freeze for ?shot= renders.
+import { createSession, stepSession, applyShot, notchSlot } from './puzzle.js';
+import { makeRng } from './rng.js';
+import { paletteFor } from './palette.js';
+import { render } from './render.js';
+import { attachInput } from './input.js';
+import { ensureAudio, startMusic, applyQuiet, setMuted, isMuted, swellForSettle } from './audio.js';
+import { quietFor } from './dimming.js';
+import { ROT_MAX } from './config.js';
 
-import { MAX_FRAME, PHASE_PLAY, PIECE_COUNT, STEP } from './config.js';
-import { computeQuietingProfile, createLullabyAudio } from './audio.js';
-import { ACTION_MUTE, ACTION_RESTART, ACTION_START, createInputController } from './input.js';
-import {
-  EVENT_ALL_SETTLED,
-  EVENT_BREATH_EXHALE,
-  EVENT_BREATH_INHALE,
-  EVENT_GOODNIGHT,
-  EVENT_SETTLED,
-  createPuzzleWorld,
-} from './puzzle.js';
-import { createRandom } from './random.js';
-import { createRenderer } from './render.js';
-import { stageShot } from './shots.js';
+const canvas = document.getElementById('scene');
+if (!canvas) throw new Error('Lullock: canvas #scene is missing');
+const ctx = canvas.getContext('2d', { alpha: false });
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+const seed = params.get('seed') ?? '1';
+const rng = makeRng(seed);
 
-const params = new URLSearchParams(window.location.search);
-const shotName = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const state = createSession(seed);
+let started = false;
+let lastT = 0;
+let clock = 0;
 
-const canvas = document.getElementById('lullock');
-const statusEl = document.getElementById('status');
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = 1280 * dpr;
+  canvas.height = 720 * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+}
+resize();
+window.addEventListener('resize', resize);
 
-const world = createPuzzleWorld(createRandom(seed));
-const renderer = createRenderer(canvas, seed);
+const input = attachInput(state, canvas, {
+  start: () => begin(),
+  mute: () => setMuted(!isMuted()),
+  restart: () => restart(),
+  revise: () => { state.hint = false; },
+});
 
-function announce(message) {
-  if (statusEl) statusEl.textContent = message;
+function begin() {
+  if (shot || started) return;
+  started = true;
+  state.phase = 'play';
+  ensureAudio();
+  startMusic();
+  applyQuiet(state.settled.size);
 }
 
-export function runShot(name) {
-  stageShot(name, world);
-  const profile = computeQuietingProfile(world.state.visualProgress, world.state.closingDescent);
-  const shotAudioInfo = { muted: false, loudness: profile.loudness };
+function restart() {
+  if (shot) return;
+  state.phase = 'title';
+  state.angle = 0;
+  state.vel = 0;
+  state.settled.clear();
+  state.dwell = 0;
+  state.dwellSlot = -1;
+  state.elapsed = 0;
+  state.breathT = 0;
+  state.frozen = false;
+  state.hint = true;
+  started = false;
+  applyQuiet(0);
+}
 
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, shotAudioInfo);
-    painted += 1;
-    if (painted < 2) {
-      requestAnimationFrame(paint);
-    } else {
-      window.__lullockState = {
-        phase: world.state.phase,
-        settledCount: world.state.settledCount,
-        visualProgress: Number(world.state.visualProgress.toFixed(4)),
-        breathCycle: world.state.breath.cycleIndex,
-        breathLabel: world.state.breath.label,
-      };
+export function frame(now) {
+  const dt = lastT === 0 ? 1 / 60 : Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  clock += dt;
+
+  input.tick(dt);
+  if (state.rotatingCheck === undefined) state.rotatingCheck = true;
+  const settledBefore = state.settled.size;
+  stepSession(state, dt, input.rotating);
+  if (state.vel > ROT_MAX) state.vel = ROT_MAX;
+  if (state.settled.size !== settledBefore) {
+    applyQuiet(state.settled.size);
+    swellForSettle();
+  }
+
+  const pal = paletteFor(state.settled.size);
+  render(ctx, state, pal, rng, clock);
+  requestAnimationFrame(frame);
+  void notchSlot;
+  void quietFor;
+}
+
+if (shot) {
+  applyShot(state, shot, rng);
+  // Render the still, then announce it twice: an attribute for dump-dom, an event for waiters.
+  const pal = paletteFor(state.settled.size);
+  render(ctx, state, pal, rng, 3.2);
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      document.documentElement.setAttribute('data-shot-ready', '1');
       window.__shotReady = true;
-    }
-  }
-  requestAnimationFrame(paint);
-}
-
-export function runSession() {
-  const audio = createLullabyAudio(seed);
-  const input = createInputController(
-    canvas,
-    renderer.getLayout,
-    () => world.state,
-    (pieceIndex) => world.nudgeTowardPiece(pieceIndex),
-    () => audio.unlock(),
-  );
-
-  let accumulator = 0;
-  let lastTime = performance.now();
-
-  function restartSession() {
-    world.reset(PHASE_PLAY);
-    accumulator = 0;
-    announce('Lullock started. Rotate the moon dial slowly to settle eight dream pieces.');
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_MUTE) {
-      const muted = audio.toggleMute();
-      announce(muted ? 'Sound muted.' : 'Sound on.');
-    }
-    if (actions & ACTION_START) {
-      world.beginSession();
-      announce('Session begun. Turn the dial gently with drag or arrow keys.');
-    }
-    if (actions & ACTION_RESTART) {
-      restartSession();
-    }
-  }
-
-  function stepOnce() {
-    const control = input.sampleControl();
-    const events = world.step(STEP, control);
-    audio.update(STEP, world.state);
-
-    if (events & EVENT_SETTLED) {
-      const piece = world.state.lastSettledPiece;
-      audio.playSettleChime(piece, world.state.visualProgress);
-      const count = world.state.settledCount;
-      announce(`${piece ? piece.name : 'Piece'} settled. ${count} of ${PIECE_COUNT}.`);
-    }
-    if (events & EVENT_ALL_SETTLED) {
-      announce('All eight dream pieces settled. The moon is full.');
-    }
-    if (events & EVENT_BREATH_INHALE) {
-      announce('Breathe in.');
-    }
-    if (events & EVENT_BREATH_EXHALE) {
-      announce('Breathe out.');
-    }
-    if (events & EVENT_GOODNIGHT) {
-      announce('Good night. Press R or click begin again.');
-    }
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    const dt = Math.min(Math.max(0, (now - lastTime) / 1000), MAX_FRAME);
-    lastTime = now;
-
-    handleActions();
-
-    if (!document.hidden) {
-      accumulator += dt;
-      while (accumulator >= STEP) {
-        stepOnce();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-
-    renderer.draw(world.state, audio.getInfo());
-  }
-
-  // Expose minimal read-only state hook for deterministic playtest verification.
-  window.__lullockDebug = {
-    getState: () => ({
-      phase: world.state.phase,
-      dialAngle: world.state.dialAngle,
-      settledCount: world.state.settledCount,
-      visualProgress: world.state.visualProgress,
-      breath: { ...world.state.breath },
-    }),
-  };
-
-  announce('Lullock: a puzzle that dims you to sleep. Click or press Space to begin.');
+      window.dispatchEvent(new CustomEvent('shotready', { detail: { shot } }));
+    });
+  });
+} else {
   requestAnimationFrame(frame);
 }
 
-if (shotName) runShot(shotName);
-else runSession();
+// A tiny handle for headless playtests: read the dial, force a settle, or check mute.
+window.__lullock = {
+  get angle() {
+    return state.angle;
+  },
+  get settled() {
+    return state.settled.size;
+  },
+  get phase() {
+    return state.phase;
+  },
+  get muted() {
+    return isMuted();
+  },
+  get slot() {
+    return notchSlot(state.angle).slot;
+  },
+  get dist() {
+    return notchSlot(state.angle).dist;
+  },
+};
